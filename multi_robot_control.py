@@ -99,10 +99,12 @@ def run(c):
             pos, rot = arm.ik.compute_end_effector_pose()
             arm.target_pos, arm.target_quat = np.asarray(pos), c.as_wxyz_quat(rot)
             arm.start_target_pos = arm.target_pos.copy()
+            arm.task_safety_enabled = bool(cfg.get("task_space_safety", {}).get("enabled", True))
         saved = c.load_kinematics_info(cfg["kinematics_info_path"])
         c.apply_saved_kinematics_to_arms(arms, saved)
         s["mobile_sign"], s["mobile_scale"], s["mobile_enabled"], _ = c.load_mobile_calibration(saved, len(mobile))
         s["arms"] = arms
+        s["auto_paint"] = c.AutoPaintState()
         s["ee_prims"] = {side: prim_below(s["root_scope"], cfg[f"{side}_ee_frame"]) for side in ("right", "left")}
         s["paint"] = c.PaintSprayVisualizer(
             stage,
@@ -161,6 +163,7 @@ def run(c):
             print("  P: ARM/FOB pose control (/dev/ttyUSB1)")
             print("  [ARM] TAB: cycle RIGHT/LEFT/BOTH | arrows: X/Y | Shift+Up/Down: Z")
             print("  [ARM] I/K: pitch | J/H: yaw | U/O: roll | R: reset")
+            print("  [ARM] N: toggle task-space singularity/effort safety limit")
             print("  [PAINT] Z: rectangle | hold X: spray | C: clear")
             print("  [V MOBILE] Q/A W/S E/D R/F T/G Y/H U/J I/K: joint1..joint8 +/-")
             print("  [V MOBILE] Arrows: body8 task control (X reversed, Shift=Z, Left/Right=joint1)")
@@ -263,6 +266,24 @@ def run(c):
             target_selector.update()
         if switched or selected is None:
             continue
+        if status.consume_auto_paint_request():
+            if not selected["full_control"]:
+                status.set_event("AUTO PAINT requires humanoid or onlyarm")
+            else:
+                refresh_base(selected)
+                auto = selected["auto_paint"]
+                started, message = c.start_auto_paint_validation(
+                    auto, selected["active_arm"], target_selector
+                )
+                if started:
+                    selected["arm_target"] = auto.arm_name
+                    selected["mode"] = "auto_paint"
+                    c.safe_apply_action(selected["controller"], c.make_wheel_drive_action(selected["wheel_indices"], 0.0, 0.0))
+                    auto.held_mobile_targets = selected["mobile_targets"].copy()
+                    status.set_event(f"AUTO PAINT started: robot {selected['slot']} {auto.arm_name.upper()} / {message}")
+                else:
+                    status.set_event(f"AUTO PAINT unavailable: {message}")
+
         if not selected["full_control"] and selected["mobile_indices"] and carb.input.KeyboardInput.B in new:
             set_mode(selected, "drive" if selected["mode"] == "ladder_task" else "ladder_task")
         if selected["full_control"]:
@@ -321,6 +342,13 @@ def run(c):
             if selected["arm_target"] != "both": selected["active_arm"] = selected["arm_target"]
             status.set_event(f"Arm target -> {selected['arm_target'].upper()}")
         active = selected["active_arm"]
+        if carb.input.KeyboardInput.N in new:
+            new_state = not arms[active].task_safety_enabled
+            safety_targets = arms.values() if selected["arm_target"] == "both" else [arms[active]]
+            for arm in safety_targets:
+                arm.task_safety_enabled = new_state
+                c.reset_arm_target_to_current(arm)
+            status.set_event(f"TASK SPACE SAFETY -> {'ON' if new_state else 'OFF'} ({selected['arm_target'].upper()})")
         if carb.input.KeyboardInput.P in new:
             if selected["mode"] == "fob":
                 set_mode(selected, "arm")
@@ -343,9 +371,26 @@ def run(c):
                 else:
                     status.set_event(f"FOB {fob_status}")
         controlled = [arms["right"], arms["left"]] if selected["arm_target"] == "both" else [arms[selected["arm_target"]]]
+        auto = selected["auto_paint"]
+        if auto.active and auto.phase != "validate":
+            auto_arm = arms[auto.arm_name]
+            current_pos, _ = auto_arm.ik.compute_end_effector_pose()
+            target_pos, auto.spraying, done = c.advance_auto_paint_sweep(auto, current_pos, dt)
+            auto_arm.target_pos = target_pos
+            if done:
+                auto.active = auto.spraying = False
+                auto.phase = "idle"
+                selected["mode"] = "arm"
+                c.reset_arm_target_to_current(auto_arm)
+                status.set_event("AUTO PAINT complete: local raster covered")
+
         if carb.input.KeyboardInput.Z in new:
             selected["paint_enabled"][active] = not selected["paint_enabled"][active]
-        if carb.input.KeyboardInput.C in new: selected["paint"].clear()
+        if carb.input.KeyboardInput.C in new:
+            selected["paint"].clear()
+            selected["auto_paint"].active = selected["auto_paint"].spraying = False
+            if selected["mode"] == "auto_paint":
+                selected["mode"] = "arm"
         refresh_base(selected)
         shift = down(carb.input.KeyboardInput.LEFT_SHIFT) or down(carb.input.KeyboardInput.RIGHT_SHIFT)
         desired = np.zeros(3)
@@ -388,11 +433,53 @@ def run(c):
             for axis, angle in rotations:
                 if angle: arm.target_quat = c.quat_norm(c.quat_mul(c.quat_from_axis_angle(axis, angle), arm.target_quat))
             action, ok = arm.ik.compute_inverse_kinematics(arm.target_pos, arm.target_quat)
+            if ok and arm.task_safety_enabled:
+                ok, arm.last_safety_reason = c.arm_action_safety_check(selected["robot"], action, selected["cfg"])
+                if not ok:
+                    c.reset_arm_target_to_current(arm)
+                    status.set_event(f"{arm.name.upper()} task command blocked: {arm.last_safety_reason}")
+            if selected["auto_paint"].active and not ok:
+                selected["auto_paint"].active = selected["auto_paint"].spraying = False
+                selected["mode"] = "arm"
+                c.reset_arm_target_to_current(arm)
+                status.set_event("AUTO PAINT emergency stop: IK/path precheck failed")
             c.safe_apply_action(ctl, action if ok else None)
-        c.safe_apply_action(ctl, c.make_mobile_joint_action(selected["mobile_indices"], selected["mobile_targets"]))
+        held_targets = (auto.held_mobile_targets
+                        if auto.active and len(auto.held_mobile_targets) == len(selected["mobile_targets"])
+                        else selected["mobile_targets"])
+        c.safe_apply_action(ctl, c.make_mobile_joint_action(selected["mobile_indices"], held_targets))
         matrix = UsdGeom.Xformable(selected["ee_prims"][active]).ComputeLocalToWorldTransform(Usd.TimeCode.Default())
-        spray_active = down(carb.input.KeyboardInput.X) or (selected["mode"] == "fob" and arduino_switch.active)
+        spray_active = (selected["auto_paint"].spraying or down(carb.input.KeyboardInput.X)
+                        or (selected["mode"] == "fob" and arduino_switch.active))
         selected["paint"].update(active, matrix, selected["paint_enabled"][active], spray_active)
+        if auto.active and auto.phase == "validate":
+            auto.validation_frames += 1
+            if auto.validation_frames >= 12:
+                hit_point = selected["paint"].last_hit_point.get(active)
+                if not target_selector.contains_world_point(hit_point):
+                    auto.active = auto.spraying = False
+                    auto.phase = "idle"
+                    selected["mode"] = "arm"
+                    c.reset_arm_target_to_current(arms[active])
+                    status.set_event("AUTO PAINT stopped: current spray does not paint inside target")
+                else:
+                    ee_position, _ = arms[active].ik.compute_end_effector_pose()
+                    c.initialize_auto_paint_sweep(
+                        auto, target_selector, hit_point, ee_position,
+                        lane_spacing_m=float(selected["cfg"].get("auto_paint_lane_spacing_m", 0.06)),
+                    )
+                    status.set_event("AUTO PAINT validated: painting local raster")
+
+        if auto.spraying and selected["paint"].last_hit_valid.get(active) is False:
+            auto.raycast_failures += 1
+        else:
+            auto.raycast_failures = 0
+        if auto.active and auto.raycast_failures >= 12:
+            auto.active = auto.spraying = False
+            auto.phase = "idle"
+            selected["mode"] = "arm"
+            c.reset_arm_target_to_current(arms[active])
+            status.set_event("AUTO PAINT stopped: nozzle raycast invalid for 12 frames")
         if frame % 10 == 0: update_status(selected, f"arm target={selected['arm_target'].upper()}")
     fob.close()
     arduino_switch.close()

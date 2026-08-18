@@ -42,6 +42,8 @@ class PaintSprayVisualizer:
         self._serial = 0
         self.max_patches = 2500
         self._ray_curves = {}
+        self.last_hit_valid = {}
+        self.last_hit_point = {}
         self.coverage_callback = None
         self.coverage_clear_callback = None
         self.nozzle_axis = Gf.Vec3d(*nozzle_axis)
@@ -187,8 +189,12 @@ class PaintSprayVisualizer:
             hit, ray_start, ray_end = self._raycast(tool_matrix, self.PAINT_RANGE_M)
             if ray_start is not None and ray_end is not None:
                 self._show_raycast(arm_name, ray_start, ray_end, hit is not None)
+                self.last_hit_valid[arm_name] = hit is not None
+                self.last_hit_point[arm_name] = None if hit is None else np.asarray(hit[0], dtype=np.float64)
         else:
             self._hide_raycast(arm_name)
+            self.last_hit_valid[arm_name] = None
+            self.last_hit_point[arm_name] = None
 
         if paint_enabled and self._frame % 3 == 0:
             if hit is not None:

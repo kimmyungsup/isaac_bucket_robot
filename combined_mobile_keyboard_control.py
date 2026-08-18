@@ -148,6 +148,11 @@ ROBOT_CONFIGS = {
         "arm_kp": 1800.0,
         "arm_kd": 750.0,
         "arm_max_force": 250.0,
+        "task_space_safety": {
+            "enabled": False, "max_ik_joint_step_rad": 0.08,
+            "max_effort_ratio": 0.70,
+            "joint_limit_margin_rad": 0.07,
+        },
         "upper_body_link_names": ["base_link"] + [f"link{i}_{side}" for side in ("L", "R") for i in range(1, 7)],
         "upper_body_target_mass": 39.0,
         "initial_joint_positions": {
@@ -172,6 +177,11 @@ ROBOT_CONFIGS = {
         "arm_kp": 3000.0,
         "arm_kd": 1200.0,
         "arm_max_force": 500.0,
+        "task_space_safety": {
+            "enabled": False, "max_ik_joint_step_rad": 0.055,
+            "max_effort_ratio": 0.60,
+            "joint_limit_margin_rad": 0.10,
+        },
         "paint_nozzle_axis": (0.0, 0.0, 1.0),
         "upper_body_link_names": ["base"] + [f"link{i}" for i in range(1, 15)],
         "upper_body_target_mass": 39.0,
@@ -773,6 +783,135 @@ class ArmState:
     axis_quality: np.ndarray = field(default_factory=lambda: np.zeros(3, dtype=np.float64))
     axis_response: np.ndarray = field(default_factory=lambda: np.eye(3, dtype=np.float64))
     axis_probe_dist: float = ALIGN_PROBE_DIST
+    task_safety_enabled: bool = True
+    last_safety_reason: str = "safe"
+
+
+def arm_action_safety_check(robot, action, cfg: dict) -> tuple[bool, str]:
+    """Reject IK branch jumps, excessive drive demand, and joint-limit targets."""
+    limits = cfg.get("task_space_safety", {})
+    if not limits or not bool(limits.get("enabled", True)):
+        return True, "disabled"
+    if action is None or action.joint_positions is None:
+        return False, "IK failed"
+    current = np.asarray(robot.get_joint_positions(), dtype=np.float64)
+    velocities = np.asarray(robot.get_joint_velocities(), dtype=np.float64)
+    target = np.asarray(action.joint_positions, dtype=np.float64).reshape(-1)
+    if action.joint_indices is None and len(target) != len(current):
+        return False, "IK action omitted partial joint indices"
+    indices = (np.arange(len(current), dtype=np.int32) if action.joint_indices is None
+               else np.asarray(action.joint_indices, dtype=np.int32).reshape(-1))
+    if len(indices) != len(target) or np.any(indices < 0) or np.any(indices >= len(current)):
+        return False, "invalid IK joint indices"
+    error = np.abs(target - current[indices])
+    max_step = float(limits["max_ik_joint_step_rad"])
+    if np.max(error, initial=0.0) > max_step:
+        return False, f"IK joint jump {np.max(error):.3f}rad > {max_step:.3f}rad"
+    effort_limit = float(cfg.get("arm_max_force", ARM_JOINT_MAX_FORCE)) * float(limits["max_effort_ratio"])
+    demand = float(cfg.get("arm_kp", KP)) * error + float(cfg.get("arm_kd", KD)) * np.abs(velocities[indices])
+    if np.max(demand, initial=0.0) > effort_limit:
+        return False, f"drive demand {np.max(demand):.1f} > {effort_limit:.1f}"
+    if hasattr(robot, "get_dof_limits"):
+        dof_limits = np.asarray(robot.get_dof_limits(), dtype=np.float64)
+        if dof_limits.ndim == 3:
+            dof_limits = dof_limits[0]
+        if dof_limits.ndim == 2 and dof_limits.shape[1] >= 2:
+            margin = float(limits["joint_limit_margin_rad"])
+            lower, upper = dof_limits[indices, 0], dof_limits[indices, 1]
+            finite = np.isfinite(lower) & np.isfinite(upper) & (upper > lower)
+            if np.any(finite & ((target < lower + margin) | (target > upper - margin))):
+                return False, f"joint-limit margin < {margin:.3f}rad"
+    return True, "safe"
+
+
+def reset_arm_target_to_current(arm: ArmState) -> None:
+    pos, rot = arm.ik.compute_end_effector_pose()
+    arm.target_pos = np.asarray(pos, dtype=np.float64)
+    arm.target_quat = as_wxyz_quat(rot)
+
+
+@dataclass
+class AutoPaintState:
+    active: bool = False
+    arm_name: str = "right"
+    phase: str = "idle"
+    spraying: bool = False
+    validation_frames: int = 0
+    offset: np.ndarray = field(default_factory=lambda: np.zeros(3, dtype=np.float64))
+    target_pos: np.ndarray = field(default_factory=lambda: np.zeros(3, dtype=np.float64))
+    held_mobile_targets: np.ndarray = field(default_factory=lambda: np.array([], dtype=np.float64))
+    waypoints: list = field(default_factory=list)
+    waypoint_index: int = 0
+    raycast_failures: int = 0
+    wall_normal: np.ndarray = field(default_factory=lambda: np.zeros(3, dtype=np.float64))
+    wall_plane_offset: float = 0.0
+    max_wall_distance: float = 0.0
+
+def start_auto_paint_validation(auto: AutoPaintState, arm_name: str, selector) -> tuple[bool, str]:
+    if selector.target is None:
+        return False, "select a target area first"
+    auto.active = True
+    auto.arm_name = arm_name
+    auto.phase = "validate"
+    auto.spraying = True
+    auto.validation_frames = 0
+    return True, "checking whether the current spray hits the target"
+
+
+def initialize_auto_paint_sweep(auto: AutoPaintState, selector, hit_point, ee_position, lane_spacing_m=0.06) -> None:
+    """Build a small, target-clipped raster around the verified spray point."""
+    corners = np.asarray(selector.target["corners"], dtype=np.float64)
+    axis_u, axis_v = corners[1] - corners[0], corners[3] - corners[0]
+    len_u, len_v = float(np.linalg.norm(axis_u)), float(np.linalg.norm(axis_v))
+    unit_u, unit_v = axis_u / len_u, axis_v / len_v
+    relative = np.asarray(hit_point, dtype=np.float64) - corners[0]
+    center_u, center_v = float(np.dot(relative, unit_u)), float(np.dot(relative, unit_v))
+    half_width, half_height = min(0.15, 0.5 * len_u), min(0.15, 0.5 * len_v)
+    u0, u1 = max(0.0, center_u - half_width), min(len_u, center_u + half_width)
+    v0, v1 = max(0.0, center_v - half_height), min(len_v, center_v + half_height)
+    auto.offset = np.asarray(ee_position, dtype=np.float64) - np.asarray(hit_point, dtype=np.float64)
+    normal = np.asarray(selector.target["normal"], dtype=np.float64)
+    if float(np.dot(auto.offset, normal)) < 0.0:
+        normal = -normal
+    auto.wall_normal = normal
+    auto.wall_plane_offset = float(np.dot(np.asarray(hit_point, dtype=np.float64), normal))
+    auto.max_wall_distance = max(0.0, float(np.dot(auto.offset, normal)))
+    lane_count = max(2, int(np.ceil((u1 - u0) / lane_spacing_m)) + 1)
+    auto.waypoints = []
+    for lane_index, u in enumerate(np.linspace(u1, u0, lane_count)):
+        heights = (v0, v1) if lane_index % 2 == 0 else (v1, v0)
+        for v in heights:
+            surface = corners[0] + unit_u * u + unit_v * v
+            auto.waypoints.append(surface + auto.offset)
+    auto.waypoint_index = 0
+    auto.target_pos = auto.waypoints[0].copy()
+    auto.phase = "raster"
+    auto.spraying = False
+    auto.raycast_failures = 0
+
+
+def advance_auto_paint_sweep(auto: AutoPaintState, current_position, dt: float, speed_scale: float = 2.0):
+    """Track the raster while preventing drift farther away from the wall."""
+    if auto.waypoint_index >= len(auto.waypoints):
+        return np.asarray(current_position, dtype=np.float64), False, True
+    current = np.asarray(current_position, dtype=np.float64)
+    auto.target_pos = np.asarray(auto.waypoints[auto.waypoint_index], dtype=np.float64)
+    target_waypoint = auto.target_pos.copy()
+    target_distance = float(np.dot(target_waypoint, auto.wall_normal) - auto.wall_plane_offset)
+    if target_distance > auto.max_wall_distance:
+        target_waypoint -= auto.wall_normal * (target_distance - auto.max_wall_distance)
+    current_distance = float(np.dot(current, auto.wall_normal) - auto.wall_plane_offset)
+    if current_distance > auto.max_wall_distance:
+        target_waypoint -= auto.wall_normal * (current_distance - auto.max_wall_distance)
+    delta = target_waypoint - current
+    distance = float(np.linalg.norm(delta))
+    step = min(EE_SPEED_MPS * speed_scale * dt, distance)
+    target = current + (delta / distance * step if distance > 1e-9 else 0.0)
+    if distance < 0.012:
+        auto.waypoint_index += 1
+    return target, True, auto.waypoint_index >= len(auto.waypoints)
+
+
 
 def main(robot_key: str) -> None:
     global CONTROL_FRAME
@@ -901,6 +1040,7 @@ def main(robot_key: str) -> None:
     status_ui.set_slots(" | ".join(f"{slot}: {name}" for slot, name in slot_names.items()))
     help_ui = ControlHelpWindow()
     target_selector = PaintTargetAreaSelector(stage, status_ui.set_event)
+    auto_paint = AutoPaintState()
     paint_visualizer.coverage_callback = target_selector.record_paint_patch
     paint_visualizer.coverage_clear_callback = target_selector.clear_coverage
     fob = FOBControlBridge()
@@ -963,6 +1103,7 @@ def main(robot_key: str) -> None:
         arm.target_pos = np.array(pos, dtype=np.float64)
         arm.target_quat = as_wxyz_quat(rot)
         arm.start_target_pos = arm.target_pos.copy()
+        arm.task_safety_enabled = bool(cfg.get("task_space_safety", {}).get("enabled", True))
 
     pressed = set()
     last_pressed = set()
@@ -988,7 +1129,7 @@ def main(robot_key: str) -> None:
 
     def spray_requested():
         keyboard_spray = is_down(carb.input.KeyboardInput.X)
-        return keyboard_spray or (control_mode == "fob" and arduino_switch.active)
+        return auto_paint.spraying or keyboard_spray or (control_mode == "fob" and arduino_switch.active)
     input_iface.subscribe_to_keyboard_events(keyboard, on_keyboard_event)
 
     def is_down(key):
@@ -1140,6 +1281,7 @@ def main(robot_key: str) -> None:
     print("  F: toggle CONTROL_FRAME (base/tool)")
     print("  R: reset selected arm target pose")
     print("  M: toggle axis auto alignment on/off for active arm")
+    print("  N: toggle task-space singularity/effort safety limit on/off")
     print("  T/G: re-run axis auto alignment for active/both arms")
     print("  ESC: quit")
     print(f"  ROBOT={robot_key}, STAGE={cfg['stage_path']}, PRIM={robot_prim_path}")
@@ -1153,6 +1295,27 @@ def main(robot_key: str) -> None:
         log_counter += 1
         newly_pressed = pressed - last_pressed
         last_pressed = set(pressed)
+
+        if status_ui.consume_auto_paint_request():
+            refresh_base_pose()
+            started, message = start_auto_paint_validation(auto_paint, active_arm, target_selector)
+            if started:
+                control_mode = "auto_paint"
+                safe_apply_action(controller, make_wheel_drive_action(wheel_joint_indices, 0.0, 0.0))
+                active_control_target = active_arm
+                auto_paint.held_mobile_targets = mobile_joint_targets.copy()
+                status_ui.set_event(f"AUTO PAINT started: {active_arm.upper()} / {message}")
+                help_ui.update_context(robot_key, control_mode, wheels=wheels)
+            else:
+                status_ui.set_event(f"AUTO PAINT unavailable: {message}")
+
+        if carb.input.KeyboardInput.C in newly_pressed:
+            paint_visualizer.clear()
+            auto_paint.active = False
+            auto_paint.spraying = False
+            if control_mode == "auto_paint":
+                control_mode = "arm"
+            status_ui.set_event("Paint drawings and automatic mode cleared")
 
         if carb.input.KeyboardInput.KEY_5 in newly_pressed:
             if control_mode == "target_area":
@@ -1263,6 +1426,13 @@ def main(robot_key: str) -> None:
             if carb.input.KeyboardInput.M in newly_pressed:
                 arms[active_arm].axis_align_enabled = not arms[active_arm].axis_align_enabled
                 status_ui.set_event(f"{active_arm.upper()} AXIS_AUTO_ALIGN -> {arms[active_arm].axis_align_enabled}")
+            if carb.input.KeyboardInput.N in newly_pressed:
+                new_state = not arms[active_arm].task_safety_enabled
+                targets = arms.values() if active_control_target == "both" else [arms[active_arm]]
+                for target_arm in targets:
+                    target_arm.task_safety_enabled = new_state
+                    reset_arm_target_to_current(target_arm)
+                status_ui.set_event(f"TASK SPACE SAFETY -> {'ON' if new_state else 'OFF'} ({active_control_target.upper()})")
             if carb.input.KeyboardInput.T in newly_pressed:
                 probe_axiswise_alignment_for_arm(active_arm)
             if carb.input.KeyboardInput.G in newly_pressed:
@@ -1280,6 +1450,22 @@ def main(robot_key: str) -> None:
 
         refresh_base_pose()
         control_arms = [arms["right"], arms["left"]] if active_control_target == "both" else [arms[active_control_target]]
+        if auto_paint.active and auto_paint.phase != "validate":
+            auto_arm = arms[auto_paint.arm_name]
+            current_pos, _ = auto_arm.ik.compute_end_effector_pose()
+            target_pos, auto_paint.spraying, done = advance_auto_paint_sweep(
+                auto_paint, current_pos, dt
+            )
+            auto_arm.target_pos = target_pos
+            if done:
+                auto_paint.active = auto_paint.spraying = False
+                auto_paint.phase = "idle"
+                control_mode = "arm"
+                reset_arm_target_to_current(auto_arm)
+                status_ui.set_event("AUTO PAINT complete: local raster covered")
+            else:
+                update_control_status("AUTO PAINT", f"raster={auto_paint.waypoint_index}/{len(auto_paint.waypoints)}")
+
         if control_mode == "drive":
             forward = is_down(carb.input.KeyboardInput.W) - is_down(carb.input.KeyboardInput.S)
             turn = is_down(carb.input.KeyboardInput.A) - is_down(carb.input.KeyboardInput.D)
@@ -1406,11 +1592,24 @@ def main(robot_key: str) -> None:
         ok = True
         for target_arm in control_arms:
             action, arm_ok = target_arm.ik.compute_inverse_kinematics(target_arm.target_pos, target_arm.target_quat)
+            if arm_ok and target_arm.task_safety_enabled:
+                arm_ok, target_arm.last_safety_reason = arm_action_safety_check(robot, action, cfg)
+                if not arm_ok:
+                    reset_arm_target_to_current(target_arm)
+                    status_ui.set_event(f"{target_arm.name.upper()} task command blocked: {target_arm.last_safety_reason}")
             ok = ok and arm_ok
             safe_apply_action(controller, action if arm_ok else None, hold_action)
+        if auto_paint.active and not ok:
+            auto_paint.active = auto_paint.spraying = False
+            control_mode = "arm"
+            reset_arm_target_to_current(arms[auto_paint.arm_name])
+            status_ui.set_event("AUTO PAINT emergency stop: IK/path precheck failed")
 
         if len(mobile_joint_targets) > 0:
-            safe_apply_action(controller, make_mobile_joint_action(mobile_joint_indices, mobile_joint_targets))
+            held_targets = (auto_paint.held_mobile_targets
+                            if auto_paint.active and len(auto_paint.held_mobile_targets) == len(mobile_joint_targets)
+                            else mobile_joint_targets)
+            safe_apply_action(controller, make_mobile_joint_action(mobile_joint_indices, held_targets))
 
         if trail_enabled:
             for target_arm in control_arms:
@@ -1430,6 +1629,34 @@ def main(robot_key: str) -> None:
             spray_requested(),
         )
 
+        if auto_paint.active and auto_paint.phase == "validate":
+            auto_paint.validation_frames += 1
+            if auto_paint.validation_frames >= 12:
+                hit_point = paint_visualizer.last_hit_point.get(active_arm)
+                if not target_selector.contains_world_point(hit_point):
+                    auto_paint.active = auto_paint.spraying = False
+                    auto_paint.phase = "idle"
+                    control_mode = "arm"
+                    reset_arm_target_to_current(arms[active_arm])
+                    status_ui.set_event("AUTO PAINT stopped: current spray does not paint inside target")
+                else:
+                    ee_position, _ = arms[active_arm].ik.compute_end_effector_pose()
+                    initialize_auto_paint_sweep(
+                        auto_paint, target_selector, hit_point, ee_position,
+                        lane_spacing_m=float(cfg.get("auto_paint_lane_spacing_m", 0.06)),
+                    )
+                    status_ui.set_event("AUTO PAINT validated: painting local raster")
+
+        if auto_paint.spraying and paint_visualizer.last_hit_valid.get(active_arm) is False:
+            auto_paint.raycast_failures += 1
+        else:
+            auto_paint.raycast_failures = 0
+        if auto_paint.active and auto_paint.raycast_failures >= 12:
+            auto_paint.active = auto_paint.spraying = False
+            auto_paint.phase = "idle"
+            control_mode = "arm"
+            reset_arm_target_to_current(arms[active_arm])
+            status_ui.set_event("AUTO PAINT stopped: nozzle raycast invalid for 12 frames")
         update_control_status(control_mode.upper(), f"frame={CONTROL_FRAME.upper()}", ik_ok=ok)
 
     fob.close()
