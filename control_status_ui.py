@@ -7,6 +7,7 @@ import omni.ui as ui
 
 class ControlStatusWindow:
     def __init__(self, robot_name: str, stage_path: str):
+        self.auto_paint_requested = False
         self.window = ui.Window("Mobile Bucket Control Status", width=520, height=720)
         self.labels = {}
         with self.window.frame:
@@ -25,6 +26,8 @@ class ControlStatusWindow:
                     self._label("fob", "FOB: connection failed")
                     self._label("arduino", "Arduino switch: connection failed")
                     self._label("event", "Last event: ready")
+                    ui.Button("START AUTO PAINT", height=34,
+                              clicked_fn=self._request_auto_paint)
                     ui.Separator()
                     ui.Label("ARM JOINTS (deg)", style={"font_size": 17})
                     self._label("arm_joints", "-")
@@ -34,6 +37,14 @@ class ControlStatusWindow:
                     ui.Separator()
                     ui.Label("WHEEL VELOCITIES (rad/s)", style={"font_size": 17})
                     self._label("wheel_joints", "not available")
+
+    def _request_auto_paint(self) -> None:
+        self.auto_paint_requested = True
+
+    def consume_auto_paint_request(self) -> bool:
+        requested = self.auto_paint_requested
+        self.auto_paint_requested = False
+        return requested
 
     def _label(self, key: str, text: str):
         self.labels[key] = ui.Label(text, word_wrap=True)

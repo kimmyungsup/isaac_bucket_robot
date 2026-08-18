@@ -256,6 +256,18 @@ class PaintTargetAreaSelector:
             return "No target area"
         return f"coverage={self.coverage_percent:.1f}%"
 
+    def contains_world_point(self, point, tolerance: float = 0.02) -> bool:
+        if self.target is None or point is None:
+            return False
+        corners = self.target["corners"]
+        relative = np.asarray(point, dtype=np.float64) - corners[0]
+        axis_u, axis_v = corners[1] - corners[0], corners[3] - corners[0]
+        if abs(float(np.dot(relative, self.target["normal"]))) > tolerance:
+            return False
+        u = float(np.dot(relative, axis_u) / np.dot(axis_u, axis_u))
+        v = float(np.dot(relative, axis_v) / np.dot(axis_v, axis_v))
+        return -1e-6 <= u <= 1.0 + 1e-6 and -1e-6 <= v <= 1.0 + 1e-6
+
     def _reset_coverage(self, corners=None) -> None:
         if corners is None:
             self._coverage_mask = None
